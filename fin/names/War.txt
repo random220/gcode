@@ -2,6 +2,7 @@
     BWXT          # BWX Technologies (BWXT)
     GD            # General Dynamics (GD)
     HEI           # HEICO (HEI)
+    HEI/A         # HEICO Class A
     HII           # Huntington Ingalls Industries (HII)
     LHX           # L3harris (LHX) Defense contractor IT service
     LMT           # Lockheed Martin (LMT)
