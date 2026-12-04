@@ -1,7 +1,7 @@
 # Shared configuration for gcloud utility scripts
 
 # GCP Project ID
-PROJECT="myfree-501315"
+PROJECT="om-proj-20261204"
 
 # Compute Engine Zone
 ZONE="us-central1-a"
