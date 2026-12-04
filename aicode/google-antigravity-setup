@@ -1,8 +1,9 @@
 #!/bin/bash
 docker rm -f rla
 rl -c rla echo
-scp ~/b/om/raw/Miniconda3-py313_26.3.2-2-Linux-aarch64.sh rla:.
-ssh -t rla 'bash ~/Miniconda3-py313_26.3.2-2-Linux-aarch64.sh -b -c'
+mini=Miniconda3-py313_26.9.4-1-Linux-aarch64.sh
+scp ~/b/om/raw/$mini rla:.
+ssh -t rla 'bash ~/'$mini' -b -c'
 ssh -t rla 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
-ssh -t rla 'rm ~/Miniconda3-py313_26.3.2-2-Linux-aarch64.sh; mkdir ~/x'
-echo 'sh rla -> cd ~/x -> agy'
+ssh -t rla 'rm ~/'$mini'; mkdir ~/x'
+echo 'ssh rla -> cd ~/x -> agy'
