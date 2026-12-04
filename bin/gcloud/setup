@@ -5,4 +5,6 @@ sudo apt-get -y install git vim curl tmux
 curl -L https://raw.githubusercontent.com/random220/gcode/refs/heads/main/bin/gcode.0 >gcode.0 2>/dev/null
 . gcode.0
 rm -f gcode.0
-~/gcode/bin/gcloud/micros
+mkdir -p ~/bin
+cd ~/bin
+ln -sf ~/gcode/bin/gcloud/micros
