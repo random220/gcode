@@ -22,6 +22,6 @@ gcloud compute firewall-rules create allow8484 --quiet \
    --rules=tcp:8484 \
    --source-ranges=0.0.0.0/0
 
-gcloud compute firewall-rules delete allow8484 --quiet --project=myfree-501315
+#gcloud compute firewall-rules delete allow8484 --quiet --project=myfree-501315
 
 EOF
