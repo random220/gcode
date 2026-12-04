@@ -11,10 +11,10 @@ gcloud compute instances create "$VM_NAME" \
 
 cat <<EOF >/dev/null
 
-gcloud compute firewall-rules list --project=myfree-501315 2>/dev/null | grep NAME
+gcloud compute firewall-rules list --project=$PROJECT 2>/dev/null | grep NAME
 
 gcloud compute firewall-rules create allow8484 --quiet \
-   --project=myfree-501315 \
+   --project=$PROJECT \
    --direction=INGRESS \
    --priority=1000 \
    --network=default \
