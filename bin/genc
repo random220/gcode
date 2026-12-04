@@ -1,144 +1,177 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 umask 077
 
-tmpdir=''
-op=enc
-# Process options using getopt
-while getopts ":t:ed" opt; do
-    case "$opt" in
-        t)
-            tmpdir="$OPTARG"
-            ;;
-        e)
-            op=enc
-            ;;
-        d)
-            op=dec
-            ;;
-        \?)
-            echo "Invalid option: -$OPTARG"
-            usage
-            ;;
-        :)
-            echo "Option -$OPTARG requires an argument."
-            ;;
-    esac
-done
+readonly SCRIPT_NAME="${0##*/}"
 
-# Shift the processed options out of the argument list
-shift $((OPTIND - 1))
+STAGE_DIR=""
+AUTO_TMPDIR=""
 
-if [[ "$tmpdir" == '' ]]; then
-    tmpdir=$(mktemp -d -t genc-XXXX)
-fi
-mkdir -p "$tmpdir"
-if [[ ! -d "$tmpdir" ]]; then
-    echo "No tmpdir \"$tmpdir\""
+cleanup() {
+    if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
+        rm -rf -- "$STAGE_DIR"
+    fi
+    if [[ -n "$AUTO_TMPDIR" && -d "$AUTO_TMPDIR" ]]; then
+        rmdir -- "$AUTO_TMPDIR" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
+usage() {
+    cat <<EOF
+Usage: $SCRIPT_NAME [-e | -d] [-t DIR] <file-or-dir>
+       $SCRIPT_NAME -h | --help
+
+Symmetrically encrypt or decrypt a file or directory using GnuPG.
+
+Options:
+  -e          Encrypt input (default). Produces .gpg, .gpg.txt, and .gpg.b64
+              (or .tar.gpg, .tar.gpg.txt, .tar.gpg.b64 for directories).
+  -d          Decrypt a .gpg, .gpg.txt, or .gpg.b64 file into <name>.plain.
+  -t DIR      Write outputs to DIR (created if missing). Defaults to a new
+              temporary directory created via mktemp.
+  -h, --help  Show this help message and exit.
+
+Environment:
+  mypass      Passphrase to use non-interactively. Prompts if unset or empty.
+
+Usage patterns:
+  # 1. Encrypt a single file into an auto-created temporary directory
+  $SCRIPT_NAME secret.txt
+
+  # 2. Encrypt a directory into a chosen output directory
+  $SCRIPT_NAME -t ./out ./my-folder
+
+  # 3. Decrypt any encrypted variant (.gpg, .gpg.txt, or .gpg.b64)
+  $SCRIPT_NAME -d -t ./out ./out/secret.txt.gpg.b64
+
+  # 4. Decrypt and extract an encrypted directory archive
+  $SCRIPT_NAME -d -t ./out ./out/my-folder.tar.gpg
+  tar -xf ./out/my-folder.tar.gpg.plain -C ./restored
+
+  # 5. Reuse a passphrase across multiple invocations without re-prompting
+  read -rsp "Password: " mypass && printf '\n' && export mypass
+  $SCRIPT_NAME -t ./out file1.txt
+  $SCRIPT_NAME -t ./out file2.txt
+EOF
+}
+
+die() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2
     exit 1
-fi
+}
 
-export op
-export tmpdir
+prompt_passphrase() {
+    if [[ -z "${mypass:-}" ]]; then
+        read -rsp 'Password: ' mypass
+        printf '\n' >&2
+        export mypass
+    fi
+}
+
+run_gpg() {
+    printf '%s\n' "$mypass" | gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-fd 0 "$@"
+}
+
+encrypt_input() {
+    local infile="$1"
+    local outdir="$2"
+    local src_file out_base
+
+    if [[ -f "$infile" ]]; then
+        src_file="$infile"
+        out_base="${outdir}/$(basename -- "$infile").gpg"
+    elif [[ -d "$infile" ]]; then
+        local resolved_dir parent_dir dir_name tar_file
+        resolved_dir="$(readlink -f -- "$infile")"
+        parent_dir="$(dirname -- "$resolved_dir")"
+        dir_name="$(basename -- "$resolved_dir")"
+        tar_file="${STAGE_DIR}/${dir_name}.tar"
+
+        tar -C "$parent_dir" -cf "$tar_file" -- "$dir_name"
+        src_file="$tar_file"
+        out_base="${outdir}/${dir_name}.tar.gpg"
+    else
+        die "Input not found (must be a regular file or directory): $infile"
+    fi
+
+    prompt_passphrase
+
+    run_gpg --symmetric --output "$out_base" -- "$src_file"
+    run_gpg --symmetric --armor --output "${out_base}.txt" -- "$src_file"
+    base64 < "$out_base" > "${out_base}.b64"
+}
+
+decrypt_input() {
+    local infile="$1"
+    local outdir="$2"
+
+    [[ -f "$infile" ]] || die "Encrypted file not found: $infile"
+
+    local outfile="${outdir}/$(basename -- "$infile").plain"
+    local src_file="$infile"
+
+    prompt_passphrase
+
+    if [[ "$infile" == *.gpg.b64 || "$infile" == *.gpg.b64.* ]]; then
+        src_file="${STAGE_DIR}/decoded.gpg"
+        base64 -d < "$infile" > "$src_file"
+    fi
+
+    run_gpg --decrypt --output "$outfile" -- "$src_file"
+}
 
 main() {
-  local infile="$1"
-  if [[ "$infile" == '' ]]; then
-    echo "Need infile"
-    exit 1
-  fi
+    local op="enc"
+    local outdir=""
+    local opt
 
-  if [[ "$op" == 'enc' ]]; then
-    if [[ -f "$infile" ]]; then
-      outfile="${tmpdir}/"$(basename "$infile").gpg
-    elif [[ -d "$infile" ]]; then
-      local bname=$(basename "$(readlink -f "$infile")")
-      outfile="${tmpdir}/$bname".tar.gpg
+    while getopts ":t:edh-:" opt; do
+        case "$opt" in
+            t) outdir="$OPTARG" ;;
+            e) op="enc" ;;
+            d) op="dec" ;;
+            h)
+                usage
+                exit 0
+                ;;
+            -)
+                case "$OPTARG" in
+                    help)
+                        usage
+                        exit 0
+                        ;;
+                    *) die "Invalid option: --$OPTARG (try -h)" ;;
+                esac
+                ;;
+            :) die "Option -$OPTARG requires an argument (try -h)" ;;
+            \?) die "Invalid option: -$OPTARG (try -h)" ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+
+    [[ $# -ge 1 && -n "${1:-}" ]] || die "Missing input file or directory (try -h)"
+    [[ $# -eq 1 ]] || die "Unexpected extra arguments: ${*:2} (try -h)"
+    local infile="$1"
+
+    STAGE_DIR="$(mktemp -d -t genc-stage-XXXXXX)"
+
+    if [[ -z "$outdir" ]]; then
+        AUTO_TMPDIR="$(mktemp -d -t genc-XXXXXX)"
+        outdir="$AUTO_TMPDIR"
     else
-      echo "File \"$infile\" not found"
-      rm -rf "$tmpdir"
-      exit 1
+        mkdir -p -- "$outdir"
     fi
-  else
-    if [[ -f "$infile" ]]; then
-      outfile="${tmpdir}/"$(basename "$infile").plain
+    [[ -d "$outdir" ]] || die "Output directory is not accessible: $outdir"
+
+    if [[ "$op" == "enc" ]]; then
+        encrypt_input "$infile" "$outdir"
     else
-      echo "File \"$infile\" not found"
-      rm -rf "$tmpdir"
-      exit 1
+        decrypt_input "$infile" "$outdir"
     fi
-  fi
 
-  if [[ "$mypass" == '' ]]; then
-      echo -n Password:
-      read -s password
-      export mypass="$password"
-  fi
-
-  if [[ "$op" == 'enc' ]]; then
-    do_enc_gpg "$infile" "$outfile"
-  else
-    do_dec_gpg "$infile" "$outfile"
-  fi
-
-  echo
-  echo
-  echo "See"
-  find "$tmpdir"
-}
-
-do_dec_openssl() {
-  local cryptfile="$1"
-  local plainfile="$2"
-  openssl enc -d -in "$cryptfile" -out "$plainfile" -base64 -aes256 -iter 12 -pass env:mypass
-  return $?
-}
-do_enc_openssl() {
-  local plainfile="$1"
-  local cryptfile="$2"
-  openssl enc -e -in "$plainfile" -out "$cryptfile" -base64 -aes256 -iter 12 -pass env:mypass
-  return $?
-}
-do_enc_gpg() {
-  local plainfile="$1"
-  local cryptfile="$2"
-  rm -f crypt.gpg
-  local status
-  if [[ -d "$plainfile" ]]; then
-    local ind=$(cd "$(dirname "$plainfile")" && pwd -P)
-    local bn=$(basename "$plainfile")
-    (cd "$ind" && tar cf "$tmpdir/${bn}.tar" "$bn")
-    gpg --passphrase-fd 0 --batch -c -o "$tmpdir"/crypt.gpg "$tmpdir/${bn}.tar" <<<"$mypass"
-    status=$?
-    gpg --passphrase-fd 0 --batch -c -o "$tmpdir"/crypt.gpg.txt -a "$tmpdir/${bn}.tar" <<<"$mypass"
-  else
-    gpg --passphrase-fd 0 --batch -c -o "$tmpdir"/crypt.gpg "$plainfile" <<<"$mypass"
-    status=$?
-    gpg --passphrase-fd 0 --batch -c -o "$tmpdir"/crypt.gpg.txt -a "$plainfile" <<<"$mypass"
-  fi
-  status=$?
-  if [[ $status == 0 ]]; then
-    mv "$tmpdir"/crypt.gpg "$cryptfile"
-    mv "$tmpdir"/crypt.gpg.txt "$cryptfile".txt
-  fi
-  if [[ -f "$cryptfile" ]]; then
-    openssl enc -base64 <"$cryptfile" >"$cryptfile".b64
-  fi
-  return $status
-}
-do_dec_gpg() {
-  local cryptfile="$1"
-  local plainfile="$2"
-  local status=0
-  if [[ "$cryptfile" =~ \.gpg\.b64$ ]] || [[ "$cryptfile" =~ \.gpg\.b64\.  ]] ; then
-    base64 -d <"$cryptfile" >"$tmpdir/a.gpg"
-    gpg --passphrase-fd 0 --batch -d -o "$plainfile" "$tmpdir/a.gpg" 2>/dev/null <<<"$mypass"
-    status=$?
-    rm -f "$tmpdir/a.gpg"
-  else
-    gpg --passphrase-fd 0 --batch -d -o "$plainfile" "$cryptfile" 2>/dev/null <<<"$mypass"
-    status=$?
-  fi
-  return $status
+    printf '\nSee:\n'
+    find "$outdir" -maxdepth 1
 }
 
 main "$@"
