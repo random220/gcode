@@ -1,10 +1,11 @@
 #!/bin/bash
-cont=CODEX
+cont=codex
+mini=Miniconda3-py313_26.9.4-1-Linux-aarch64.sh
 docker rm -f $cont
 rl -c $cont echo
-scp ~/b/om/raw/Miniconda3-py313_26.3.2-2-Linux-aarch64.sh $cont:.
-ssh -t $cont 'bash ~/Miniconda3-py313_26.3.2-2-Linux-aarch64.sh -b -c'
-ssh -t $cont 'rm ~/Miniconda3-py313_26.3.2-2-Linux-aarch64.sh; mkdir ~/x'
+scp ~/b/om/raw/$mini $cont:.
+ssh -t $cont 'bash ~/'$mini' -b -c'
+ssh -t $cont 'rm ~/'$mini'; mkdir ~/x'
 ssh -t $cont 'curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash'
 ssh -t $cont 'nvm install v24.18.0'
 ssh -t $cont 'nvm alias default v24.18.0'

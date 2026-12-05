@@ -1,9 +1,10 @@
 #!/bin/bash
-cont=GROK
+cont=grok
 docker rm -f $cont
 rl -c $cont echo
-scp ~/b/om/raw/Miniconda3-py313_26.3.2-2-Linux-aarch64.sh $cont:.
-ssh -t $cont 'bash ~/Miniconda3-py313_26.3.2-2-Linux-aarch64.sh -b -c'
-ssh -t $cont 'rm ~/Miniconda3-py313_26.3.2-2-Linux-aarch64.sh; mkdir ~/x'
+mini=Miniconda3-py313_26.9.4-1-Linux-aarch64.sh
+scp ~/b/om/raw/$mini $cont:.
+ssh -t $cont 'bash ~/'$mini' -b -c'
+ssh -t $cont 'rm ~/'$mini'; mkdir ~/x'
 ssh -t $cont 'curl -fsSL https://x.ai/cli/install.sh | bash'
 echo "ssh $cont -> cd ~/x -> grok"
