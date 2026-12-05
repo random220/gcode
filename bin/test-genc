@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# Exercise genc. A non-zero exit means a failed assertion.
+set -euo pipefail
+umask 077
+
+ROOT="$(cd "$(dirname -- "$0")" && pwd)"
+GENC="${ROOT}/genc"
+REAL_GPG="$(command -v gpg)"
+REAL_TAR="$(command -v tar)"
+REAL_B64="$(command -v base64)"
+REAL_FIND="$(command -v find)"
+
+TMP="$(mktemp -d -t genc-test-XXXXXX)"
+export GNUPGHOME="${TMP}/gnupg"
+mkdir -m 700 -- "$GNUPGHOME"
+export LEAKLOG="${TMP}/leak"
+export CALLLOG="${TMP}/calls"
+: > "$LEAKLOG"
+: > "$CALLLOG"
+
+cleanup() {
+    rm -rf -- "$TMP"
+}
+trap cleanup EXIT
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+assert_eq() {
+    local got="$1" want="$2" label="$3"
+    [[ "$got" == "$want" ]] || fail "${label}: got [${got}] want [${want}]"
+}
+
+run_ok() {
+    local out err status
+    out="${TMP}/stdout"
+    err="${TMP}/stderr"
+    set +e
+    "$@" >"$out" 2>"$err"
+    status=$?
+    set -e
+    [[ "$status" -eq 0 ]] || {
+        printf 'command failed (%s):' "$status" >&2
+        printf ' %q' "$@" >&2
+        printf '\n--- stderr ---\n' >&2
+        cat "$err" >&2
+        fail "expected success"
+    }
+}
+
+run_fail() {
+    local needle="$1"
+    shift
+    local out err status
+    out="${TMP}/stdout"
+    err="${TMP}/stderr"
+    set +e
+    "$@" >"$out" 2>"$err"
+    status=$?
+    set -e
+    [[ "$status" -ne 0 ]] || fail "expected failure: $*"
+    grep -F -q -- "$needle" "$err" || {
+        printf 'stderr:\n' >&2
+        cat "$err" >&2
+        fail "missing error [${needle}]"
+    }
+}
+
+install_wrappers() {
+    local bin="${TMP}/bin"
+    mkdir -p -- "$bin"
+    cat > "${bin}/gpg" <<EOF
+#!/usr/bin/env bash
+printf 'gpg\\n' >> "\$CALLLOG"
+if [[ -n "\${GENC_PASSPHRASE-}" || -n "\${mypass-}" || -n "\${genc_pass-}" ]]; then
+    printf 'gpg env leak\\n' >> "\$LEAKLOG"
+fi
+exec ${REAL_GPG@Q} "\$@"
+EOF
+    cat > "${bin}/tar" <<EOF
+#!/usr/bin/env bash
+printf 'tar\\n' >> "\$CALLLOG"
+if [[ -n "\${GENC_PASSPHRASE-}" || -n "\${mypass-}" || -n "\${genc_pass-}" ]]; then
+    printf 'tar env leak\\n' >> "\$LEAKLOG"
+fi
+exec ${REAL_TAR@Q} "\$@"
+EOF
+    cat > "${bin}/base64" <<EOF
+#!/usr/bin/env bash
+printf 'base64\\n' >> "\$CALLLOG"
+if [[ -n "\${GENC_PASSPHRASE-}" || -n "\${mypass-}" || -n "\${genc_pass-}" ]]; then
+    printf 'base64 env leak\\n' >> "\$LEAKLOG"
+fi
+exec ${REAL_B64@Q} "\$@"
+EOF
+    cat > "${bin}/find" <<EOF
+#!/usr/bin/env bash
+printf 'find\\n' >> "\$CALLLOG"
+if [[ -n "\${GENC_PASSPHRASE-}" || -n "\${mypass-}" || -n "\${genc_pass-}" ]]; then
+    printf 'find env leak\\n' >> "\$LEAKLOG"
+fi
+exec ${REAL_FIND@Q} "\$@"
+EOF
+    chmod 700 "${bin}/gpg" "${bin}/tar" "${bin}/base64" "${bin}/find"
+    export PATH="${bin}:${PATH}"
+}
+
+install_wrappers
+
+# --- help ---
+run_ok "$GENC" -h
+grep -F -q 'GENC_PASSPHRASE' "${TMP}/stdout"
+grep -F -q -- "-f" "${TMP}/stdout"
+
+# --- file round trip, one ciphertext, whitespace passphrase ---
+PASS='  secret  '
+SRC="${TMP}/plain"
+printf 'hello plaintext\n' > "$SRC"
+ENC="${TMP}/enc"
+mkdir -p -- "$ENC"
+run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -t "$ENC" "$SRC"
+[[ -f "${ENC}/plain.gpg" && -f "${ENC}/plain.gpg.txt" && -f "${ENC}/plain.gpg.b64" ]] \
+    || fail "missing encodings"
+mode_gpg="$(stat -c '%a' "${ENC}/plain.gpg")"
+assert_eq "$mode_gpg" "600" "ciphertext mode"
+
+dearmor="${TMP}/from-armor.gpg"
+fromb64="${TMP}/from-b64.gpg"
+"$REAL_GPG" --batch --quiet --no-options --dearmor --output "$dearmor" "${ENC}/plain.gpg.txt"
+base64 -d < "${ENC}/plain.gpg.b64" > "$fromb64"
+cmp -s "$dearmor" "${ENC}/plain.gpg" || fail "armor is not the binary ciphertext"
+cmp -s "$fromb64" "${ENC}/plain.gpg" || fail "base64 is not the binary ciphertext"
+
+for variant in plain.gpg plain.gpg.txt plain.gpg.b64; do
+    dec="${TMP}/dec-${variant}"
+    mkdir -p -- "$dec"
+    run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -d -t "$dec" "${ENC}/${variant}"
+    [[ -f "${dec}/plain" ]] || fail "decrypt ${variant} did not restore plain"
+    cmp -s "${dec}/plain" "$SRC" || fail "decrypt ${variant} plaintext mismatch"
+done
+
+# prompted passphrase keeps surrounding spaces and requires a match
+ENC2="${TMP}/enc-prompt"
+mkdir -p -- "$ENC2"
+printf '%s\n%s\n' "$PASS" "$PASS" | run_ok "$GENC" -t "$ENC2" "$SRC"
+decp="${TMP}/dec-prompt"
+mkdir -p -- "$decp"
+printf '%s\n' "$PASS" | run_ok "$GENC" -d -t "$decp" "${ENC2}/plain.gpg"
+cmp -s "${decp}/plain" "$SRC" || fail "prompted passphrase did not round-trip"
+
+printf '%s\n%s\n' "$PASS" "secret" | run_fail "do not match" "$GENC" -t "${TMP}/no-such-out" "$SRC"
+# -t creates the directory before the prompt. A mismatch must not leave ciphertext.
+if [[ -d "${TMP}/no-such-out" ]]; then
+    [[ -z "$(find "${TMP}/no-such-out" -mindepth 1 -print -quit)" ]] \
+        || fail "mismatch left output files"
+fi
+
+# --- no clobber, then -f ---
+first_sum="$(sha256sum "${ENC}/plain.gpg" | awk '{print $1}')"
+run_fail "Refusing to overwrite" env GENC_PASSPHRASE="$PASS" "$GENC" -t "$ENC" "$SRC"
+second_sum="$(sha256sum "${ENC}/plain.gpg" | awk '{print $1}')"
+assert_eq "$second_sum" "$first_sum" "refused overwrite still changed bytes"
+run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -f -t "$ENC" "$SRC"
+third_sum="$(sha256sum "${ENC}/plain.gpg" | awk '{print $1}')"
+[[ "$third_sum" != "$first_sum" ]] || fail "forced re-encrypt produced identical ciphertext"
+"$REAL_GPG" --batch --quiet --no-options --dearmor --output "${TMP}/re.gpg" "${ENC}/plain.gpg.txt"
+cmp -s "${TMP}/re.gpg" "${ENC}/plain.gpg" || fail "re-encrypted armor diverged"
+
+# A directory at any destination blocks all three outputs, even with -f.
+for variant in plain.gpg plain.gpg.txt plain.gpg.b64; do
+    blocked="${TMP}/blocked-${variant}"
+    mkdir -p -- "${blocked}/${variant}"
+    run_fail "Refusing to replace a directory with a file" \
+        env GENC_PASSPHRASE="$PASS" "$GENC" -f -t "$blocked" "$SRC"
+    assert_eq "$(find "$blocked" -mindepth 1 -print)" "${blocked}/${variant}" \
+        "directory collision changed outputs"
+done
+
+# With -f, a directory symlink is replaced at the destination itself.
+linked="${TMP}/linked-output"
+target="${TMP}/link-target"
+mkdir -- "$linked" "$target"
+ln -s -- "$target" "${linked}/plain.gpg"
+run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -f -t "$linked" "$SRC"
+[[ -f "${linked}/plain.gpg" && ! -L "${linked}/plain.gpg" ]] \
+    || fail "force did not replace the destination symlink"
+[[ -z "$(find "$target" -mindepth 1 -print -quit)" ]] \
+    || fail "force wrote through the destination symlink"
+
+# --- bad passphrase writes nothing, and -f still does not destroy a good file ---
+fresh="${TMP}/bad-fresh"
+mkdir -p -- "$fresh"
+run_fail "decryption failed" env GENC_PASSPHRASE="nope" "$GENC" -d -t "$fresh" "${ENC}/plain.gpg"
+[[ ! -e "${fresh}/plain" ]] || fail "bad decrypt created a plaintext"
+keep="${TMP}/keep"
+mkdir -p -- "$keep"
+printf 'ORIGINAL\n' > "${keep}/plain"
+run_fail "Refusing to overwrite" env GENC_PASSPHRASE="nope" "$GENC" -d -t "$keep" "${ENC}/plain.gpg"
+run_fail "decryption failed" env GENC_PASSPHRASE="nope" "$GENC" -d -f -t "$keep" "${ENC}/plain.gpg"
+assert_eq "$(cat "${keep}/plain")" "ORIGINAL" "bad decrypt clobbered plaintext"
+
+# --- empty passphrase, conflicts, missing input, devices ---
+run_fail "Passphrase is empty" env GENC_PASSPHRASE="" "$GENC" -t "$ENC" "$SRC"
+run_fail "mutually exclusive" env GENC_PASSPHRASE="$PASS" "$GENC" -e -d -t "$ENC" "$SRC"
+run_fail "mutually exclusive" env GENC_PASSPHRASE="$PASS" "$GENC" -de "$SRC"
+run_fail "non-empty directory" env GENC_PASSPHRASE="$PASS" "$GENC" -t "" "$SRC"
+run_fail "Input not found" env GENC_PASSPHRASE="$PASS" "$GENC" -t "$ENC" "${TMP}/missing-file"
+run_fail "not a regular file or directory" env GENC_PASSPHRASE="$PASS" "$GENC" -t "$ENC" /dev/null
+fifo="${TMP}/fifo"
+mkfifo "$fifo"
+run_fail "not a regular file or directory" env GENC_PASSPHRASE="$PASS" "$GENC" -t "$ENC" "$fifo"
+ln -s "${TMP}/missing-file" "${TMP}/broken"
+run_fail "broken symlink" env GENC_PASSPHRASE="$PASS" "$GENC" -t "$ENC" "${TMP}/broken"
+run_fail "root directory" env GENC_PASSPHRASE="$PASS" "$GENC" -t "$ENC" /
+run_fail "Unexpected extra arguments" env GENC_PASSPHRASE="$PASS" "$GENC" -t "$ENC" "$SRC" "$SRC"
+
+# attached -t must not look like -e/-d
+run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -t"${TMP}/attached" "$SRC"
+[[ -f "${TMP}/attached/plain.gpg" ]] || fail "attached -t did not write output"
+
+# --- directory round trip, symlink name, internal symlink, dotfile ---
+tree="${TMP}/tree"
+mkdir -p -- "${tree}/sub dir"
+printf 'inside\n' > "${tree}/sub dir/a.txt"
+printf 'dot\n' > "${tree}/.hidden"
+ln -s /etc/hostname "${tree}/link"
+: > "${tree}/empty-file"
+mkdir -p -- "${tree}/empty-dir"
+alias_dir="${TMP}/alias"
+ln -s "$tree" "$alias_dir"
+dout="${TMP}/dir-enc"
+mkdir -p -- "$dout"
+run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -t "$dout" "$alias_dir"
+[[ -f "${dout}/alias.gpg" ]] || fail "symlink directory used the target name"
+drest="${TMP}/dir-rest"
+mkdir -p -- "$drest"
+run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -d -t "$drest" "${dout}/alias.gpg.txt"
+[[ -f "${drest}/alias/sub dir/a.txt" ]] || fail "directory decrypt missed nested file"
+[[ -f "${drest}/alias/.hidden" ]] || fail "directory decrypt missed dotfile"
+[[ -d "${drest}/alias/empty-dir" ]] || fail "empty directory was not restored"
+cmp -s "${drest}/alias/sub dir/a.txt" "${tree}/sub dir/a.txt" || fail "nested content mismatch"
+assert_eq "$(readlink "${drest}/alias/link")" "/etc/hostname" "internal symlink target"
+# b64 encoding matches the binary
+base64 -d < "${dout}/alias.gpg.b64" > "${TMP}/alias.b64"
+cmp -s "${TMP}/alias.b64" "${dout}/alias.gpg" || fail "directory base64 diverged"
+
+# output inside the tree is refused, and nothing new is archived from a previous out dir
+run_fail "inside the input directory" env GENC_PASSPHRASE="$PASS" "$GENC" -t "${tree}/out" "$tree"
+
+# filename with a newline
+bad="${TMP}/badnames"
+mkdir -p -- "$bad"
+touch -- "${bad}/ok"
+printf '' > "${bad}"/$'bad\nname'
+run_fail "newline" env GENC_PASSPHRASE="$PASS" "$GENC" -t "$dout" "$bad"
+
+# encrypting "." uses the directory's real name and an outside -t
+here="${TMP}/project"
+mkdir -p -- "$here"
+printf 'x\n' > "${here}/x.txt"
+(
+    cd "$here"
+    run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -t "$dout" .
+)
+[[ -f "${dout}/project.gpg" ]] || fail "genc . did not use the directory name"
+
+# --- mypass fallback, GENC_PASSPHRASE wins ---
+mf="${TMP}/mypass-file"
+printf 'm\n' > "$mf"
+mout="${TMP}/mypass-out"
+mkdir -p -- "$mout"
+run_ok env mypass="$PASS" "$GENC" -t "$mout" "$mf"
+mdec="${TMP}/mypass-dec"
+mkdir -p -- "$mdec"
+run_ok env mypass="$PASS" "$GENC" -d -t "$mdec" "${mout}/mypass-file.gpg"
+cmp -s "${mdec}/mypass-file" "$mf" || fail "mypass fallback failed"
+run_fail "decryption failed" env GENC_PASSPHRASE="other" mypass="$PASS" \
+    "$GENC" -d -t "${TMP}/mypass-wrong" "${mout}/mypass-file.gpg"
+
+# --- v1 directory archive is extracted; a tar file with a different root is not ---
+v1src="${TMP}/v1"
+mkdir -p -- "${v1src}/my-folder"
+printf 'old\n' > "${v1src}/my-folder/old.txt"
+v1tar="${TMP}/my-folder.tar"
+tar -C "$v1src" -cf "$v1tar" my-folder
+v1gpg="${TMP}/v1/my-folder.tar.gpg"
+mkdir -p -- "${TMP}/v1out"
+printf '%s\n' "$PASS" | "$REAL_GPG" --batch --yes --quiet --no-options \
+    --pinentry-mode loopback --passphrase-fd 0 \
+    --symmetric --cipher-algo AES256 --output "${TMP}/v1out/my-folder.tar.gpg" "$v1tar"
+run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -d -t "${TMP}/v1rest" "${TMP}/v1out/my-folder.tar.gpg"
+[[ -f "${TMP}/v1rest/my-folder/old.txt" ]] || fail "v1 directory archive was not extracted"
+cmp -s "${TMP}/v1rest/my-folder/old.txt" "${v1src}/my-folder/old.txt"
+
+notes="${TMP}/notes.tar"
+tar -C "$v1src" -cf "$notes" my-folder
+nout="${TMP}/notes-enc"
+mkdir -p -- "$nout"
+run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -t "$nout" "$notes"
+nrest="${TMP}/notes-rest"
+mkdir -p -- "$nrest"
+run_ok env GENC_PASSPHRASE="$PASS" "$GENC" -d -t "$nrest" "${nout}/notes.tar.gpg"
+[[ -f "${nrest}/notes.tar" ]] || fail "tar file whose top member differs was extracted"
+cmp -s "${nrest}/notes.tar" "$notes" || fail "restored tar bytes differ"
+
+# --- auto temp dir permissions, and stage dirs do not remain ---
+stages_before="$(find /tmp -maxdepth 1 -name 'genc-stage-*' -printf '%f\n' | sort)"
+auto_out="$(env GENC_PASSPHRASE="$PASS" "$GENC" "$SRC")"
+auto_line="$(printf '%s\n' "$auto_out" | sed -n '2p')"
+auto_dir="$(dirname -- "$auto_line")"
+[[ -d "$auto_dir" ]] || fail "auto output directory missing"
+assert_eq "$(stat -c '%a' "$auto_dir")" "700" "auto dir mode"
+assert_eq "$(stat -c '%a' "${auto_dir}/plain.gpg")" "600" "auto file mode"
+rm -rf -- "$auto_dir"
+stages_after="$(find /tmp -maxdepth 1 -name 'genc-stage-*' -printf '%f\n' | sort)"
+assert_eq "$stages_after" "$stages_before" "stage directory left behind"
+
+# --- children do not see the passphrase ---
+if [[ -s "$LEAKLOG" ]]; then
+    cat "$LEAKLOG" >&2
+    fail "passphrase leaked to a child environment"
+fi
+grep -q '^gpg$' "$CALLLOG" || fail "gpg wrapper was never invoked"
+grep -q '^tar$' "$CALLLOG" || fail "tar wrapper was never invoked"
+grep -q '^base64$' "$CALLLOG" || fail "base64 wrapper was never invoked"
+
+printf 'ok\n'

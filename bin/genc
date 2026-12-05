@@ -1,58 +1,64 @@
 #!/usr/bin/env bash
+# Encrypt or decrypt a file or directory with GnuPG.
+#
+# A file <name> becomes <name>.gpg, <name>.gpg.txt, and <name>.gpg.b64.
+# The armor and base64 files are encodings of that one ciphertext.
+# A directory uses the same three names. Its plaintext is a tar of the
+# directory contents prefixed with the 9-byte marker GENCDIR1\n, streamed
+# into gpg so the tar is never stored on disk. Decrypt rebuilds the directory.
+# A directory archive from the previous version (<name>.tar.gpg and its
+# armor/base64 siblings) is still extracted when every member lives under <name>/.
+#
+# Requires Bash 4+, GNU tar, GNU coreutils, and GnuPG 2.1 or newer.
 set -euo pipefail
 umask 077
 
 readonly SCRIPT_NAME="${0##*/}"
+readonly DIR_MARKER='GENCDIR1'
 
 STAGE_DIR=""
 AUTO_TMPDIR=""
+FORCE=0
+OP=""
 
 cleanup() {
-    if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
+    if [[ -n "$STAGE_DIR" && ! -L "$STAGE_DIR" ]]; then
         rm -rf -- "$STAGE_DIR"
     fi
-    if [[ -n "$AUTO_TMPDIR" && -d "$AUTO_TMPDIR" ]]; then
+    if [[ -n "$AUTO_TMPDIR" ]]; then
         rmdir -- "$AUTO_TMPDIR" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
     cat <<EOF
-Usage: $SCRIPT_NAME [-e | -d] [-t DIR] <file-or-dir>
+Usage: $SCRIPT_NAME [-e | -d] [-f] [-t DIR] <file-or-dir>
        $SCRIPT_NAME -h | --help
 
 Symmetrically encrypt or decrypt a file or directory using GnuPG.
 
 Options:
-  -e          Encrypt input (default). Produces .gpg, .gpg.txt, and .gpg.b64
-              (or .tar.gpg, .tar.gpg.txt, .tar.gpg.b64 for directories).
-  -d          Decrypt a .gpg, .gpg.txt, or .gpg.b64 file into <name>.plain.
+  -e          Encrypt input (default). Writes <name>.gpg, <name>.gpg.txt,
+              and <name>.gpg.b64. Armor and base64 are encodings of the
+              .gpg ciphertext. A directory is packed as a tar and restored
+              as a directory on decrypt.
+  -d          Decrypt a .gpg, .gpg.txt, or .gpg.b64 file. Restores the
+              original file name, or the directory when the payload is a
+              directory archive.
+  -f, --force Overwrite an existing output file or directory.
   -t DIR      Write outputs to DIR (created if missing). Defaults to a new
-              temporary directory created via mktemp.
+              temporary directory.
   -h, --help  Show this help message and exit.
 
 Environment:
-  mypass      Passphrase to use non-interactively. Prompts if unset or empty.
+  GENC_PASSPHRASE   Passphrase to use without a prompt. If this is unset,
+                    mypass is used. If both are unset, the script prompts
+                    and, when encrypting, asks a second time. The value is
+                    not passed to child processes.
 
-Usage patterns:
-  # 1. Encrypt a single file into an auto-created temporary directory
-  $SCRIPT_NAME secret.txt
-
-  # 2. Encrypt a directory into a chosen output directory
-  $SCRIPT_NAME -t ./out ./my-folder
-
-  # 3. Decrypt any encrypted variant (.gpg, .gpg.txt, or .gpg.b64)
-  $SCRIPT_NAME -d -t ./out ./out/secret.txt.gpg.b64
-
-  # 4. Decrypt and extract an encrypted directory archive
-  $SCRIPT_NAME -d -t ./out ./out/my-folder.tar.gpg
-  tar -xf ./out/my-folder.tar.gpg.plain -C ./restored
-
-  # 5. Reuse a passphrase across multiple invocations without re-prompting
-  read -rsp "Password: " mypass && printf '\n' && export mypass
-  $SCRIPT_NAME -t ./out file1.txt
-  $SCRIPT_NAME -t ./out file2.txt
 EOF
 }
 
@@ -61,76 +67,290 @@ die() {
     exit 1
 }
 
-prompt_passphrase() {
-    if [[ -z "${mypass:-}" ]]; then
-        read -rsp 'Password: ' mypass
-        printf '\n' >&2
-        export mypass
+need_commands() {
+    local cmd
+    for cmd in gpg tar base64 find mktemp readlink dd cmp tail; do
+        command -v "$cmd" >/dev/null 2>&1 || die "Required command not found: $cmd"
+    done
+}
+
+# The passphrase is written to gpg on fd 3. It is not a child argv or env var.
+# gpg reads one line from that fd, so the newline is only a delimiter.
+run_gpg() {
+    command gpg --batch --yes --quiet --no-options --no-symkey-cache \
+        --pinentry-mode loopback --passphrase-fd 3 "$@" \
+        3< <(printf '%s\n' "$genc_pass")
+}
+
+validate_passphrase() {
+    [[ -n "$genc_pass" ]] || die "Passphrase is empty"
+    [[ "$genc_pass" != *$'\n'* ]] || die "Passphrase must be a single line"
+}
+
+stash_env_passphrase() {
+    # Unset any inherited export attribute before storing the secret.
+    unset genc_pass REPLY
+    local supplied="${GENC_PASSPHRASE+x}${mypass+x}"
+    genc_pass="${GENC_PASSPHRASE-${mypass-}}"
+    unset GENC_PASSPHRASE mypass
+    if [[ -n "$supplied" ]]; then
+        validate_passphrase
     fi
 }
 
-run_gpg() {
-    printf '%s\n' "$mypass" | gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-fd 0 "$@"
+read_passphrase() {
+    local prompt="$1"
+    if ! IFS= read -rsp "$prompt" REPLY; then
+        printf '\n' >&2
+        die "Could not read passphrase"
+    fi
+    printf '\n' >&2
+}
+
+load_passphrase() {
+    [[ -z "$genc_pass" ]] || return 0
+    local REPLY
+    read_passphrase 'Password: '
+    genc_pass="$REPLY"
+    if [[ "$OP" == e ]]; then
+        read_passphrase 'Confirm password: '
+        [[ "$genc_pass" == "$REPLY" ]] || die "Passphrases do not match"
+    fi
+    validate_passphrase
+}
+
+refuse_overwrite() {
+    local path
+    [[ "$FORCE" -eq 1 ]] && return 0
+    for path in "$@"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            die "Refusing to overwrite: $path (use -f)"
+        fi
+    done
+}
+
+input_base() {
+    local infile="$1" clean base resolved
+    [[ "$infile" != "/" ]] || die "Refusing to archive the root directory"
+    clean="${infile%/}"
+    [[ -n "$clean" ]] || die "Empty input path"
+    base="$(basename -- "$clean")"
+    if [[ "$base" == "." || "$base" == ".." ]]; then
+        resolved="$(readlink -f -- "$clean")" || die "Cannot resolve path: $infile"
+        base="$(basename -- "$resolved")"
+    fi
+    [[ -n "$base" && "$base" != "/" && "$base" != "." && "$base" != ".." ]] \
+        || die "Refusing to use this input name: $infile"
+    [[ "$base" != *$'\n'* && "$base" != */* ]] \
+        || die "Input name contains a slash or newline: $infile"
+    printf '%s\n' "$base"
+}
+
+path_is_inside() {
+    local child="$1" parent="$2"
+    [[ "$child" == "$parent" || "$child" == "$parent"/* ]]
+}
+
+reject_newline_names() {
+    local root="$1" path
+    find "$root" -print0 > "${STAGE_DIR}/names"
+    while IFS= read -r -d '' path; do
+        [[ "$path" != *$'\n'* ]] || die "Refusing to archive a name that contains a newline"
+    done < "${STAGE_DIR}/names"
+}
+
+check_encoding_destinations() {
+    local path
+    refuse_overwrite "$@"
+    for path in "$@"; do
+        [[ ! -d "$path" || -L "$path" ]] \
+            || die "Refusing to replace a directory with a file: $path"
+    done
+}
+
+publish_encodings() {
+    local bin="$1" dest_base="$2"
+    local asc="${STAGE_DIR}/payload.asc" b64="${STAGE_DIR}/payload.b64"
+    local out_bin="${dest_base}.gpg" out_asc="${dest_base}.gpg.txt" out_b64="${dest_base}.gpg.b64"
+    command gpg --batch --yes --quiet --no-options --enarmor --output "$asc" -- "$bin"
+    command base64 < "$bin" > "$b64"
+    chmod 600 -- "$bin" "$asc" "$b64"
+    check_encoding_destinations "$out_bin" "$out_asc" "$out_b64"
+    mv -fT -- "$bin" "$out_bin"
+    mv -fT -- "$asc" "$out_asc"
+    mv -fT -- "$b64" "$out_b64"
+    printf 'Wrote:\n%s\n%s\n%s\n' "$out_bin" "$out_asc" "$out_b64"
 }
 
 encrypt_input() {
-    local infile="$1"
-    local outdir="$2"
-    local src_file out_base
-
-    if [[ -f "$infile" ]]; then
-        src_file="$infile"
-        out_base="${outdir}/$(basename -- "$infile").gpg"
-    elif [[ -d "$infile" ]]; then
-        local resolved_dir parent_dir dir_name tar_file
-        resolved_dir="$(readlink -f -- "$infile")"
-        parent_dir="$(dirname -- "$resolved_dir")"
-        dir_name="$(basename -- "$resolved_dir")"
-        tar_file="${STAGE_DIR}/${dir_name}.tar"
-
-        tar -C "$parent_dir" -cf "$tar_file" -- "$dir_name"
-        src_file="$tar_file"
-        out_base="${outdir}/${dir_name}.tar.gpg"
-    else
-        die "Input not found (must be a regular file or directory): $infile"
+    local src="$1" outdir="$2" base dest root out_real stage_real
+    local bin="${STAGE_DIR}/payload.gpg"
+    if [[ -L "$src" && ! -e "$src" ]]; then
+        die "Input is a broken symlink: $src"
     fi
+    [[ -e "$src" ]] || die "Input not found: $src"
+    base="$(input_base "$src")"
+    dest="$outdir/$base"
+    check_encoding_destinations "$dest.gpg" "$dest.gpg.txt" "$dest.gpg.b64"
 
-    prompt_passphrase
+    local -a options=(--symmetric --cipher-algo AES256 --force-mdc --output "$bin")
+    if [[ -f "$src" ]]; then
+        load_passphrase
+        run_gpg "${options[@]}" -- "$src"
+    elif [[ -d "$src" ]]; then
+        root="$(readlink -f -- "$src")" || die "Cannot resolve path: $src"
+        [[ "$root" != "/" ]] || die "Refusing to archive the root directory"
+        out_real="$(readlink -f -- "$outdir")" || die "Cannot resolve output directory: $outdir"
+        stage_real="$(readlink -f -- "$STAGE_DIR")"
+        if path_is_inside "$out_real" "$root"; then
+            die "Output directory is inside the input directory: $outdir"
+        fi
+        if path_is_inside "$stage_real" "$root"; then
+            die "Temporary directory is inside the input directory. Set TMPDIR outside that tree."
+        fi
+        load_passphrase
+        reject_newline_names "$root"
+        {
+            printf '%s\n' "$DIR_MARKER"
+            command tar -C "$root" -cf - .
+        } | run_gpg "${options[@]}"
+    else
+        die "Input is not a regular file or directory: $src"
+    fi
+    publish_encodings "$bin" "$dest"
+}
 
-    run_gpg --symmetric --output "$out_base" -- "$src_file"
-    run_gpg --symmetric --armor --output "${out_base}.txt" -- "$src_file"
-    base64 < "$out_base" > "${out_base}.b64"
+bytes_eq() {
+    local file="$1" offset="$2" length="$3" expected="$4"
+    cmp -s \
+        <(dd if="$file" bs=1 skip="$offset" count="$length" 2>/dev/null || true) \
+        <(printf '%s' "$expected")
+}
+
+validate_member() {
+    local member="$1"
+    [[ "$member" != /* ]] || die "Archive member has an absolute path: $member"
+    [[ "$member" != *$'\n'* ]] || die "Archive member contains a newline"
+    [[ "/$member/" != */../* ]] || die "Archive member escapes the output directory: $member"
+}
+
+members_under() {
+    local top="$1" member first
+    shift
+    [[ "$#" -ge 1 ]] || return 1
+    for member in "$@"; do
+        first="${member%%/*}"
+        [[ "$first" == "$top" ]] || return 1
+    done
+    for member in "$@"; do
+        validate_member "$member"
+    done
+}
+
+prepare_dest_dir() {
+    local dest="$1"
+    refuse_overwrite "$dest"
+    if [[ -L "$dest" || ( -e "$dest" && ! -d "$dest" ) ]]; then
+        rm -f -- "$dest"
+    fi
+    mkdir -p -- "$dest"
+}
+
+extract_tar() {
+    local tarfile="$1" dest="$2" member
+    local list="${STAGE_DIR}/extract-members"
+    local -a members=()
+    command tar -tf "$tarfile" > "$list"
+    mapfile -t members < "$list"
+    for member in "${members[@]+"${members[@]}"}"; do
+        validate_member "$member"
+    done
+    prepare_dest_dir "$dest"
+    # GNU tar strips leading slashes unless --absolute-names is set.
+    command tar -C "$dest" -xf "$tarfile"
 }
 
 decrypt_input() {
-    local infile="$1"
-    local outdir="$2"
-
+    local infile="$1" outdir="$2"
+    local name stem src payload dest top tarfile
+    local -a members=()
     [[ -f "$infile" ]] || die "Encrypted file not found: $infile"
+    name="$(basename -- "$infile")"
+    case "$name" in
+        *.gpg.b64) stem="${name%.gpg.b64}" ;;
+        *.gpg.txt) stem="${name%.gpg.txt}" ;;
+        *.gpg) stem="${name%.gpg}" ;;
+        *) die "Encrypted file name must end in .gpg, .gpg.txt, or .gpg.b64: $name" ;;
+    esac
+    [[ -n "$stem" && "$stem" != "." && "$stem" != ".." ]] \
+        || die "Refusing to restore this file name: $name"
+    [[ "$stem" != *$'\n'* ]] || die "Encrypted file name contains a newline: $name"
 
-    local outfile="${outdir}/$(basename -- "$infile").plain"
-    local src_file="$infile"
-
-    prompt_passphrase
-
-    if [[ "$infile" == *.gpg.b64 || "$infile" == *.gpg.b64.* ]]; then
-        src_file="${STAGE_DIR}/decoded.gpg"
-        base64 -d < "$infile" > "$src_file"
+    # v1 directory archives restore to the name without .tar. Check both
+    # candidates before spending the passphrase on a clobber.
+    if [[ "$stem" == *.tar ]]; then
+        refuse_overwrite "${outdir}/${stem%.tar}" "${outdir}/${stem}"
+    else
+        refuse_overwrite "${outdir}/${stem}"
     fi
 
-    run_gpg --decrypt --output "$outfile" -- "$src_file"
+    load_passphrase
+    payload="${STAGE_DIR}/payload"
+    if [[ "$name" == *.gpg.b64 ]]; then
+        src="${STAGE_DIR}/decoded.gpg"
+        command base64 -d < "$infile" > "$src"
+    else
+        src="$infile"
+    fi
+    run_gpg --decrypt --output "$payload" -- "$src"
+    chmod 600 -- "$payload"
+
+    if bytes_eq "$payload" 0 9 "${DIR_MARKER}"$'\n' \
+        && bytes_eq "$payload" 266 5 "ustar"; then
+        dest="${outdir}/${stem}"
+        tarfile="${STAGE_DIR}/tree.tar"
+        tail -c +10 "$payload" > "$tarfile"
+        extract_tar "$tarfile" "$dest"
+        printf 'Wrote:\n%s\n' "$dest"
+        return 0
+    fi
+
+    if [[ "$stem" == *.tar ]] && bytes_eq "$payload" 257 5 "ustar"; then
+        top="${stem%.tar}"
+        command tar -tf "$payload" > "${STAGE_DIR}/members"
+        mapfile -t members < "${STAGE_DIR}/members"
+        if members_under "$top" "${members[@]+"${members[@]}"}"; then
+            dest="${outdir}/${top}"
+            prepare_dest_dir "$dest"
+            command tar -C "$outdir" -xf "$payload"
+            printf 'Wrote:\n%s\n' "$dest"
+            return 0
+        fi
+    fi
+
+    dest="${outdir}/${stem}"
+    if [[ -d "$dest" && ! -L "$dest" ]]; then
+        die "Refusing to replace a directory with a file: $dest"
+    fi
+    refuse_overwrite "$dest"
+    mv -f -- "$payload" "$dest"
+    printf 'Wrote:\n%s\n' "$dest"
 }
 
 main() {
-    local op="enc"
-    local outdir=""
-    local opt
-
-    while getopts ":t:edh-:" opt; do
+    local opt outdir="" infile
+    while getopts ":t:edfh-:" opt; do
         case "$opt" in
-            t) outdir="$OPTARG" ;;
-            e) op="enc" ;;
-            d) op="dec" ;;
+            t)
+                [[ -n "$OPTARG" ]] || die "Option -t requires a non-empty directory (try -h)"
+                outdir="$OPTARG"
+                ;;
+            e|d)
+                [[ -z "$OP" || "$OP" == "$opt" ]] \
+                    || die "Options -e and -d are mutually exclusive (try -h)"
+                OP="$opt"
+                ;;
+            f) FORCE=1 ;;
             h)
                 usage
                 exit 0
@@ -141,6 +361,7 @@ main() {
                         usage
                         exit 0
                         ;;
+                    force) FORCE=1 ;;
                     *) die "Invalid option: --$OPTARG (try -h)" ;;
                 esac
                 ;;
@@ -150,28 +371,26 @@ main() {
     done
     shift $((OPTIND - 1))
 
-    [[ $# -ge 1 && -n "${1:-}" ]] || die "Missing input file or directory (try -h)"
-    [[ $# -eq 1 ]] || die "Unexpected extra arguments: ${*:2} (try -h)"
-    local infile="$1"
+    [[ "$#" -ge 1 && -n "${1:-}" ]] || die "Missing input file or directory (try -h)"
+    [[ "$#" -eq 1 ]] || die "Unexpected extra arguments: ${*:2} (try -h)"
+    infile="$1"
 
+    OP="${OP:-e}"
+    stash_env_passphrase
+    need_commands
     STAGE_DIR="$(mktemp -d -t genc-stage-XXXXXX)"
-
     if [[ -z "$outdir" ]]; then
-        AUTO_TMPDIR="$(mktemp -d -t genc-XXXXXX)"
+        AUTO_TMPDIR="$(mktemp -d -t genc-out-XXXXXX)"
         outdir="$AUTO_TMPDIR"
     else
         mkdir -p -- "$outdir"
     fi
-    [[ -d "$outdir" ]] || die "Output directory is not accessible: $outdir"
 
-    if [[ "$op" == "enc" ]]; then
+    if [[ "$OP" == e ]]; then
         encrypt_input "$infile" "$outdir"
     else
         decrypt_input "$infile" "$outdir"
     fi
-
-    printf '\nSee:\n'
-    find "$outdir" -maxdepth 1
 }
 
 main "$@"
