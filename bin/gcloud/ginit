@@ -1,3 +1,17 @@
 #!/bin/bash
+install_gcloud() {
+    [[ $(uname -p) == aarch64 ]] || return
+    [[ $(uname -o) == GNU/Linux  ]] || return
+    local tmpdir=$(mktemp -d)
+    (
+    cd "$tmpdir"
+    curl -O https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-arm.tar.gz
+    tar -xzf google-cloud-cli-linux-arm.tar.gz
+    ./google-cloud-sdk/install.sh
+    )
+    rm -rf "$tmpdir"
+}
+command -v gcloud >/dev/null || install_gcloud
+command -v gcloud >/dev/null || exit
 gcloud init
-gcloud auth login --update-adc
+#gcloud auth login --update-adc

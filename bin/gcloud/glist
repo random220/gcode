@@ -1,9 +1,6 @@
 #!/bin/bash
-out=$(gcloud projects list 2>/dev/null)
-echo "$out"
-p=$(echo "$out" |grep PROJECT_ID:|awk '{print $2}')
-echo -- -----
-if [[ $p != '' ]]; then
-    gcloud compute instances list --project=$p 2>/dev/null
-fi
+gcloud projects list
+echo -- '------'
+gcloud compute instances list
+# gcloud compute instances list --project=$p
 
