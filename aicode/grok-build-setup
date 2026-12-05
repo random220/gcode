@@ -2,7 +2,7 @@
 cont=grok
 docker rm -f $cont
 rl -c $cont echo
-mini=Miniconda3-py313_26.9.4-1-Linux-aarch64.sh
+mini=Miniconda3-py314_26.9.4-1-Linux-aarch64.sh
 scp ~/b/om/raw/$mini $cont:.
 ssh -t $cont 'bash ~/'$mini' -b -c'
 ssh -t $cont 'rm ~/'$mini'; mkdir ~/x'
