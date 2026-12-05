@@ -7,4 +7,19 @@ scp ~/b/om/raw/$mini $cont:.
 ssh -t $cont 'bash ~/'$mini' -b -c'
 ssh -t $cont 'rm ~/'$mini'; mkdir ~/x'
 ssh -t $cont 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+cat <<"__EOF" | ssh $cont bash -
+mkdir -p ~/.gemini/antigravity-cli
+cat > ~/.gemini/antigravity-cli/settings.json <<EOF
+{
+  "agentMode": "accept-edits",
+  "colorScheme": "light",
+  "enableTerminalSandbox": false,
+  "toolPermission": "always-proceed",
+  "trustedWorkspaces": [
+    "/home/om/x"
+  ]
+}
+EOF
+__EOF
+
 echo "ssh $cont -> cd ~/x -> agy"
