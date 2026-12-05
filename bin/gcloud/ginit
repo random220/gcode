@@ -2,14 +2,13 @@
 install_gcloud() {
     [[ $(uname -p) == aarch64 ]] || return
     [[ $(uname -o) == GNU/Linux  ]] || return
-    local tmpdir=$(mktemp -d)
-    (
-    cd "$tmpdir"
+    mkdir -p ~/.local
+    cd ~/.local
     curl -O https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-linux-arm.tar.gz
     tar -xzf google-cloud-cli-linux-arm.tar.gz
+    rm google-cloud-cli-linux-arm.tar.gz
     ./google-cloud-sdk/install.sh
-    )
-    rm -rf "$tmpdir"
+    . ~/.bashrc
 }
 command -v gcloud >/dev/null || install_gcloud
 command -v gcloud >/dev/null || exit
