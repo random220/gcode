@@ -1,8 +1,8 @@
 #!/bin/bash
 cont=codex
-mini=Miniconda3-py313_26.9.4-1-Linux-aarch64.sh
+mini=Miniconda3-py314_26.9.4-1-Linux-aarch64.sh
 docker rm -f $cont
-rl -c $cont echo
+rl -c $cont echo # rl is a wrapper to create a rocky linux docker container
 scp ~/b/om/raw/$mini $cont:.
 ssh -t $cont 'bash ~/'$mini' -b -c'
 ssh -t $cont 'rm ~/'$mini'; mkdir ~/x'

@@ -1,9 +1,10 @@
 #!/bin/bash
-docker rm -f rla
-rl -c rla echo
-mini=Miniconda3-py313_26.9.4-1-Linux-aarch64.sh
-scp ~/b/om/raw/$mini rla:.
-ssh -t rla 'bash ~/'$mini' -b -c'
-ssh -t rla 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
-ssh -t rla 'rm ~/'$mini'; mkdir ~/x'
-echo 'ssh rla -> cd ~/x -> agy'
+cont=antig
+mini=Miniconda3-py314_26.9.4-1-Linux-aarch64.sh
+docker rm -f $cont
+rl -c $cont echo # rl is a wrapper to create a rocky linux docker container
+scp ~/b/om/raw/$mini $cont:.
+ssh -t $cont 'bash ~/'$mini' -b -c'
+ssh -t $cont 'rm ~/'$mini'; mkdir ~/x'
+ssh -t $cont 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+echo "ssh $cont -> cd ~/x -> agy"
