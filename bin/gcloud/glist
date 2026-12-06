@@ -1,4 +1,8 @@
 #!/bin/bash
+command -v gcloud 2>/dev/null || {
+  echo 'Error: gcloud not found. Run ./ginit'
+  exit
+}
 gcloud projects list
 echo -- '------'
 gcloud compute instances list
