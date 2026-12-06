@@ -1,9 +1,16 @@
 #!/bin/bash
 
-command -v microsocks || {
-    sudo apt-get -y update
-    sudo apt-get -y install microsocks
+do_install() {
+    local util=$1
+    command -v $util || {
+        sudo apt-get -y update
+        sudo apt-get -y install $util
+    }
 }
+for util in tmux curl vim microsocks; do
+    do_install $util
+done
+
 end_micros() {
     pkill -f microsocks
     sleep 1
