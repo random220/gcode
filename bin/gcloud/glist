@@ -3,8 +3,11 @@ command -v gcloud 2>/dev/null || {
   echo 'Error: gcloud not found. Run ./ginit'
   exit
 }
-gcloud projects list
-echo -- '------'
-gcloud compute instances list
-# gcloud compute instances list --project=$p
+echo '------'
+out=$(gcloud projects list)
+echo "$out"
+project=$(echo "$out" | grep NAME:|awk '{print $2}')
+echo '------'
+#gcloud compute instances list
+gcloud compute instances list --project=$project
 
