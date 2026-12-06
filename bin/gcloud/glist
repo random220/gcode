@@ -5,8 +5,7 @@ command -v gcloud 2>/dev/null || {
 }
 echo '------'
 # % gcloud --format=json projects list
-# [
-#   {
+# [ #   {
 #     "createTime": "2026-12-04T13:28:55.653Z",
 #     "lifecycleState": "ACTIVE",
 #     "name": "om-proj-20261204",
