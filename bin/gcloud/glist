@@ -4,9 +4,20 @@ command -v gcloud 2>/dev/null || {
   exit
 }
 echo '------'
-out=$(gcloud projects list)
+# % gcloud --format=json projects list
+# [
+#   {
+#     "createTime": "2026-12-04T13:28:55.653Z",
+#     "lifecycleState": "ACTIVE",
+#     "name": "om-proj-20261204",
+#     "projectId": "om-proj-20261204",
+#     "projectNumber": "575776014747"
+#   }
+# ]
+# 
+out=$(gcloud --format=json projects list)
 echo "$out"
-project=$(echo "$out" | grep NAME:|awk '{print $2}')
+project=$(echo "$out" | jq -r '.[].name')
 echo '------'
 #gcloud compute instances list
 gcloud compute instances list --project=$project
