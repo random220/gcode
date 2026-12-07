@@ -684,7 +684,7 @@ proxen() {
     echo "$cmd"
     bash -c "$cmd"
 
-    cmd=$(ssh vm1  'bin/micros -n'|grep curl)
+    cmd=$(ssh -t -F ~/.ssh/gvm0/config vm0  'bin/micros -n'|grep -- 'curl --socks5'|tr -d '\r')
     echo "$cmd"
     bash -c "$cmd"
 }
@@ -694,7 +694,7 @@ proxe() {
     echo "$cmd"
     bash -c "$cmd"
 
-    cmd=$(ssh vm1  'bin/micros'|grep curl)
+    cmd=$(ssh -t -F ~/.ssh/gvm0/config vm0  'bin/micros'|grep -- 'curl --socks5'|tr -d '\r')
     echo "$cmd"
     bash -c "$cmd"
 }

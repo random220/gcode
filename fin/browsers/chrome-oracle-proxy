@@ -5,7 +5,7 @@ set -x
 browser=chrome   # edge or chrome
 server=oracle    # google or oracle
 
-ip_google=34.24.93.239
+ip_google=$(grep HostName ~/.ssh/gvm0/config |awk '{print $2}')
 ip_ora0=193.122.158.170
 
 

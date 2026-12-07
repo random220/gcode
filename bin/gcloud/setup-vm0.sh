@@ -253,8 +253,8 @@ Host ${VM_NAME}
     User ${SSH_USER}
     IdentityFile ~/.ssh/gvm0/id-rsa
     IdentitiesOnly yes
-    UserKnownHostsFile ~/.ssh/gvm0/known_hosts
-    StrictHostKeyChecking accept-new
+    UserKnownHostsFile=/dev/null
+    StrictHostKeyChecking=no
 EOF
 chmod 600 "$SSH_CONFIG"
 
@@ -280,9 +280,12 @@ echo "  SSH Config:  ${SSH_CONFIG}"
 echo "  Firewall:    ${FW_RULE} (tcp:${PORT} from 0.0.0.0/0 -> tag:${FW_TAG})"
 echo ""
 if [[ "$SSH_READY" == "yes" ]]; then
+  ssh -F ~/.ssh/gvm0/config vm0 'mkdir -p ~/bin'
+  scp -F ~/.ssh/gvm0/config ~/gcode/fin/google-oracle-cloud-vms/micros vm0:bin
+  echo
   echo "SSH verified! Connect with:"
+  echo "  ssh -F ~/.ssh/gvm0/config vm0"
 else
   echo "Warning: SSH did not respond within 60s (VM may still be booting or port 22 may be restricted)."
   echo "Try connecting with:"
 fi
-echo "  ssh -F ~/.ssh/gvm0/config vm0"
