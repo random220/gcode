@@ -8,7 +8,7 @@ show_help() {
 Usage: rl [-c <container_name>] [-h|--help] [command]
        rl [-c <container_name>] 0
 
-A launcher/wrapper script for managing Rocky Linux 9-based Docker development containers.
+A launcher/wrapper script for managing Rocky Linux 10-based Docker development containers.
 
 Options:
   -c <name>   Specify a custom container name (defaults to 'rl').

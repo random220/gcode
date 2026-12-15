@@ -1,4 +1,4 @@
-FROM rockylinux:9
+FROM rockylinux:10
 
 RUN dnf update -y && \
     dnf -y --allowerasing install \
@@ -9,12 +9,13 @@ RUN dnf update -y && \
     ssh-keygen -A && \
     dnf install -y epel-release && \
     dnf install -y zip unzip && \
-    dnf install -y make perl && \
-    dnf install -y tesseract python3-img2pdf poppler-utils pdftk ghostscript && \
+    dnf install -y make perl python3-pip && \
+    dnf install -y tesseract poppler-utils pdftk ghostscript && \
     useradd -s /bin/bash -m om && \
     (echo "om:welcome" | chpasswd) && \
     dnf -y install sudo && \
     (echo 'om ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/om) && \
+    su - om -c 'mkdir -p ~/bin; pip install -U pip img2pdf' && \
     echo
 
 #EXPOSE 22
