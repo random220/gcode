@@ -205,8 +205,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--setup", action="store_true", help="create or replace encrypted credentials")
     modes.add_argument("--import-vault", action="store_true", help="embed existing credentials.gpg without decrypting")
-    modes.add_argument("--show-token", action="store_true", help="reveal GitHub token on the terminal")
-    modes.add_argument("--show-ssh", action="store_true", help="reveal SSH password on the terminal")
+    modes.add_argument("--show", action="store_true", help="reveal GitHub token and SSH password together on the terminal")
     modes.add_argument("-p", action="store_true", help="print script without credentials")
     parser.add_argument("seconds", type=int, nargs="?", default=30, help="SSH tunnel lifetime (default 30)")
     args = parser.parse_args()
@@ -224,13 +223,12 @@ def main():
         return
     if args.seconds < 0:
         parser.error("seconds must be nonnegative")
-    if args.show_token or args.show_ssh:
+    if args.show:
         if not sys.stdout.isatty():
-            sys.exit("Reveal commands require terminal output.")
+            sys.exit("--show requires terminal output.")
         token, ssh = credentials()
-        if args.show_ssh and not ssh:
-            sys.exit("No SSH password stored. SSH key authentication is configured.")
-        print(token if args.show_token else ssh)
+        print("GitHub token:", token)
+        print("SSH password:", ssh or "(SSH key authentication)")
         return
     token, ssh = credentials()
     with serve(token) as path:
