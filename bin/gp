@@ -191,6 +191,8 @@ def sync(env, password, seconds):
     try:
         git("fetch", "origin")
         git("checkout", "main")
+        # Removing origin on shell exit also clears branch tracking.
+        git("branch", "--set-upstream-to=origin/main", "main")
         git("merge", "origin/main")
         # Quitting the pager early can terminate git log with SIGPIPE.
         subprocess.run(["git", "log", "--all", "--graph", "--decorate", "--oneline"],
