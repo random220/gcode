@@ -1,0 +1,19 @@
+#!/bin/bash
+
+# 1. Remove the hidden user directory (extensions, theme state, user configs)
+rm -rf ~/.antigravity
+
+# 2. Remove macOS caches and HTTP storages
+rm -rf ~/Library/Caches/com.google.antigravity
+rm -rf ~/Library/Caches/com.google.antigravity.ShipIt
+rm -rf ~/Library/HTTPStorages/com.google.antigravity
+
+# 3. Remove saved application state (open windows, UI state)
+rm -rf ~/Library/Saved\ Application\ State/com.google.antigravity.savedState
+
+#mine
+#rm -f ~/.gemini/config/config.json
+rm -rf ~/.gemini
+rm -rf ~/Library/Application\ Support/Antigravity
+rm -f ~/Library/Preferences/com.google.antigravity.plist
+rm -rf ~/Library/Logs/Antigravity
