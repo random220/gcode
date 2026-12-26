@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Sync ~/gcode and open Bash with temporary GitHub authentication."""
+import argparse
+import base64
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import warnings
+from contextlib import contextmanager
+
+URL = "https://github.com/random220/gcode"
+REPO = Path.home() / "gcode"
+CONFIG = Path.home() / ".config/gpull"
+EMBEDDED = "jA0ECQMKYEWO0PykZMz/0ncBmalGuRxOScf3BvBDT41WPL4cnYlq6aY+COTgnXGnNswE5z+G9oppuKAIFZcvIpmjR6938JbttDve+ZzGufRqFXyQadKLMrF1pyxAzJyHvV8J1Y3dX3f+g4pzly6YkuVyOXN2WYKiDXda+35QpPlg0DoJIULvZg=="
+SCRIPT = str(Path(__file__).resolve())
+HOST = "76.236.30.161"
+
+
+# The checkout can replace gpull during a session. Keep the credential
+# helper next to its socket, outside the working tree.
+ASKPASS = """#!/usr/bin/env python3
+import socket
+import sys
+from pathlib import Path
+
+prompt = sys.argv[1].strip()
+if prompt{normalize} != {prompt}:
+    sys.exit(1)
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(str(Path(__file__).with_name("ask")))
+    with client.makefile("rb") as stream:
+        sys.stdout.buffer.write(stream.read())
+"""
+
+
+@contextmanager
+def serve(secret, *, ssh=False):
+    # The child environment contains a private socket path, never the secret.
+    with tempfile.TemporaryDirectory(prefix="gpull-", dir="/tmp") as folder:
+        path = folder + "/ask"
+        helper = Path(folder) / "askpass"
+        prompt = f"om@{HOST}'s password:" if ssh else "Password for 'https://x@github.com/random220/gcode':"
+        helper.write_text(ASKPASS.format(prompt=repr(prompt), normalize=".lower()" if ssh else ""))
+        helper.chmod(0o700)
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(path)
+            server.listen()
+            server.settimeout(0.25)
+            stop = threading.Event()
+
+            def respond():
+                while not stop.is_set():
+                    try:
+                        conn, _ = server.accept()
+                        with conn:
+                            conn.sendall(secret.encode() + b"\n")
+                    except (socket.timeout, BrokenPipeError, ConnectionResetError):
+                        continue
+
+            thread = threading.Thread(target=respond, daemon=True)
+            thread.start()
+            try:
+                yield str(helper)
+            finally:
+                stop.set()
+                thread.join()
+
+
+def gpg(password, payload, *options):
+    # GnuPG reads one passphrase line followed by the data from the same pipe.
+    if not password or "\n" in password or "\x00" in password:
+        sys.exit("A nonempty, single-line passphrase is required.")
+    home = CONFIG / "gnupg"
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    result = subprocess.run(
+        ["gpg", "--homedir", str(home), "--no-options", "--batch", "--no-tty", "--quiet",
+         "--pinentry-mode", "loopback", "--no-symkey-cache",
+         "--passphrase-fd", "0", "--output", "-", *options],
+        input=password.encode() + b"\n" + payload, stdout=subprocess.PIPE,
+    )
+    # Never use partial plaintext if GnuPG reports an integrity failure.
+    if result.returncode or not result.stdout:
+        sys.exit("GnuPG failed. Check the passphrase and credentials file.")
+    return result.stdout
+
+
+def source_with(payload):
+    source = Path(SCRIPT).read_text()
+    marker = f'EMBEDDED = "{EMBEDDED}"'
+    if source.count(marker) != 1:
+        sys.exit("Script changed. Retry with the current copy.")
+    return source.replace(marker, f'EMBEDDED = "{payload}"')
+
+
+def embed(encrypted):
+    script = Path(SCRIPT)
+    source = source_with(base64.b64encode(encrypted).decode("ascii"))
+    with tempfile.TemporaryDirectory(dir=script.parent) as folder:
+        tmp = Path(folder) / "gpull"
+        tmp.write_text(source)
+        tmp.chmod(0o700)
+        tmp.replace(script)
+    print(f"Encrypted credentials embedded in {script}")
+
+
+def credentials():
+    if not EMBEDDED:
+        sys.exit("Run gpull --setup or gpull --import-vault first.")
+    password = getpass.getpass("gpull passphrase: ")
+    data = base64.b64decode(EMBEDDED, validate=True)
+    return json.loads(gpg(password, data, "--decrypt"))
+
+
+def setup():
+    token = getpass.getpass("GitHub token: ")
+    ssh = getpass.getpass("Tunnel SSH password (empty for SSH key): ")
+    password = getpass.getpass("New gpull passphrase: ")
+    if not token or password != getpass.getpass("Repeat passphrase: "):
+        sys.exit("Token and matching passphrases required.")
+    encrypted = gpg(password, json.dumps([token, ssh]).encode(),
+                    "--cipher-algo", "AES256", "--s2k-mode", "3",
+                    "--s2k-digest-algo", "SHA512", "--s2k-count", "65011712",
+                    "--symmetric")
+    embed(encrypted)
+
+
+def git_env(path):
+    env = os.environ.copy()
+    settings = [
+        ("credential.helper", ""), ("credential.username", "x"),
+        ("credential.useHttpPath", "true"), ("http.sslVerify", "true"),
+        ("http.followRedirects", "false"),
+    ]
+    env.pop("GIT_SSL_NO_VERIFY", None)
+    env.update(LC_MESSAGES="C", LANGUAGE="C", GIT_ASKPASS=path, GIT_TERMINAL_PROMPT="0",
+               GIT_CONFIG_COUNT=str(len(settings)))
+    for i, (name, value) in enumerate(settings):
+        env[f"GIT_CONFIG_KEY_{i}"] = name
+        env[f"GIT_CONFIG_VALUE_{i}"] = value
+    return env
+
+
+def tunnel(password, seconds):
+    command = ["ssh", "-F", "/dev/null", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ExitOnForwardFailure=yes", "-o", "NumberOfPasswordPrompts=1",
+               "-L", "127.0.0.1:3128:localhost:3128", "-p", "2222", "-f"]
+    with serve(password, ssh=True) as path:
+        env = dict(os.environ, SSH_ASKPASS=path, SSH_ASKPASS_REQUIRE="force",
+                   LC_ALL="C")
+        if not password:
+            command.extend(["-o", "BatchMode=yes"])
+        subprocess.run([*command, "om@" + HOST, "sleep", str(seconds)], env=env, check=True)
+
+
+def sync(env, password, seconds):
+    def git(*args, **kwargs):
+        return subprocess.run(["git", *args], env=env, check=True, **kwargs)
+
+    def reachable():
+        return subprocess.run(["git", "ls-remote", URL], env=env,
+                              stdout=subprocess.DEVNULL).returncode == 0
+
+    os.chdir(Path.home())
+    if not reachable():
+        env["ALL_PROXY"] = "http://127.0.0.1:3128"
+        if not reachable():
+            tunnel(password, seconds)
+            git("ls-remote", URL, stdout=subprocess.DEVNULL)
+
+    if not REPO.exists():
+        git("clone", URL, str(REPO))
+    os.chdir(REPO)
+    if Path(git("rev-parse", "--show-toplevel", capture_output=True,
+                text=True).stdout.strip()) != REPO.resolve():
+        sys.exit("~/gcode must be a Git repository root.")
+    if "origin" in git("remote", capture_output=True, text=True).stdout.splitlines():
+        urls = git("config", "--local", "--get-all", "remote.origin.url", capture_output=True,
+                   text=True).stdout.splitlines()
+        if len(urls) != 1 or not re.fullmatch(
+                r"https://(?:[^/]*@)?github\.com/random220/gcode(?:\.git)?/?", urls[0]):
+            sys.exit("Refusing to replace an unrelated or ambiguous origin.")
+        git("remote", "remove", "origin")
+    git("remote", "add", "origin", URL)
+    try:
+        git("fetch", "origin")
+        git("checkout", "main")
+        git("merge", "origin/main")
+        # Quitting the pager early can terminate git log with SIGPIPE.
+        subprocess.run(["git", "log", "--all", "--graph", "--decorate", "--oneline"],
+                       env=env, check=False)
+        return subprocess.call(["bash", "-i"], env=env)
+    finally:
+        git("remote", "remove", "origin")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--setup", action="store_true", help="create or replace encrypted credentials")
+    modes.add_argument("--import-vault", action="store_true", help="embed existing credentials.gpg without decrypting")
+    modes.add_argument("--show-token", action="store_true", help="reveal GitHub token on the terminal")
+    modes.add_argument("--show-ssh", action="store_true", help="reveal SSH password on the terminal")
+    modes.add_argument("-p", action="store_true", help="print script without credentials")
+    parser.add_argument("seconds", type=int, nargs="?", default=30, help="SSH tunnel lifetime (default 30)")
+    args = parser.parse_args()
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    if args.import_vault:
+        if EMBEDDED:
+            sys.exit("Already configured. Use --setup to replace credentials.")
+        embed((CONFIG / "credentials.gpg").read_bytes())
+        return
+    if args.p:
+        print(source_with(""), end="")
+        return
+    if args.setup:
+        setup()
+        return
+    if args.seconds < 0:
+        parser.error("seconds must be nonnegative")
+    if args.show_token or args.show_ssh:
+        if not sys.stdout.isatty():
+            sys.exit("Reveal commands require terminal output.")
+        token, ssh = credentials()
+        if args.show_ssh and not ssh:
+            sys.exit("No SSH password stored. SSH key authentication is configured.")
+        print(token if args.show_token else ssh)
+        return
+    token, ssh = credentials()
+    with serve(token) as path:
+        return sync(git_env(path), ssh, args.seconds)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (OSError, getpass.GetPassWarning) as error:
+        sys.exit(str(error))
