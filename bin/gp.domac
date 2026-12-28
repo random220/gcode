@@ -1,0 +1,8 @@
+cat gp.domac
+echo '-------------------'
+python3 -I -c '
+import hashlib, hmac, getpass
+p = getpass.getpass().encode()
+k = hashlib.scrypt(p, salt=b"gp-auth-v1", n=65536, r=8, p=1, maxmem=134217728)
+print(hmac.digest(k, open("gp","rb").read(), "sha256").hex())
+'
