@@ -18,7 +18,7 @@ from contextlib import contextmanager
 URL = "https://github.com/random220/gcode"
 REPO = Path.home() / "gcode"
 CONFIG = Path.home() / ".config/gpull"
-EMBEDDED = "jA0ECQMKYEWO0PykZMz/0ncBmalGuRxOScf3BvBDT41WPL4cnYlq6aY+COTgnXGnNswE5z+G9oppuKAIFZcvIpmjR6938JbttDve+ZzGufRqFXyQadKLMrF1pyxAzJyHvV8J1Y3dX3f+g4pzly6YkuVyOXN2WYKiDXda+35QpPlg0DoJIULvZg=="
+EMBEDDED = "jA0ECQMKFmvRhzhxI5H/0ncBw41FfuUixD2QJ4M+7cVtgxBRmczBlYYQJrDQvCCGwZkLTgyPeaAiWHV2Tbz1ZhmQvlHYt6aq2kcBGFhNgFKsYadoSn1p2qfTRCvH/8xOsKCRmIjGExwPc10ASZ7/EoNB+Mt9JdCA7syy/ndPj6ksC8O+ubGMDw=="
 SCRIPT = str(Path(__file__).resolve())
 HOST = "76.236.30.161"
 
